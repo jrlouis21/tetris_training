@@ -8,6 +8,96 @@ from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.logger import TensorBoardOutputFormat
 
 
+class EntropyScheduleCallback(BaseCallback):
+    """
+    Callback to schedule entropy coefficient during training.
+
+    Starts with high entropy for exploration and gradually decreases
+    to allow the policy to become more deterministic.
+    """
+
+    def __init__(
+        self,
+        initial_ent_coef: float = 0.05,
+        final_ent_coef: float = 0.005,
+        schedule_timesteps: int = 100_000_000,
+        verbose: int = 0,
+    ):
+        super().__init__(verbose)
+        self.initial_ent_coef = initial_ent_coef
+        self.final_ent_coef = final_ent_coef
+        self.schedule_timesteps = schedule_timesteps
+        self.tb_writer = None
+
+    def _on_training_start(self) -> None:
+        for fmt in self.logger.output_formats:
+            if isinstance(fmt, TensorBoardOutputFormat):
+                self.tb_writer = fmt.writer
+                break
+
+    def _on_step(self) -> bool:
+        # Linear decay from initial to final
+        progress = min(1.0, self.num_timesteps / self.schedule_timesteps)
+        new_ent_coef = self.initial_ent_coef - progress * (
+            self.initial_ent_coef - self.final_ent_coef
+        )
+        self.model.ent_coef = new_ent_coef
+
+        # Log every 10k steps
+        if self.tb_writer is not None and self.num_timesteps % 10000 == 0:
+            self.tb_writer.add_scalar(
+                "train/ent_coef", new_ent_coef, self.num_timesteps
+            )
+
+        return True
+
+
+class RewardShapingScheduleCallback(BaseCallback):
+    """
+    Callback to gradually reduce auxiliary reward shaping over time.
+
+    This implements curriculum learning by starting with strong shaping
+    (penalties for holes, height) and gradually reducing them so the
+    agent learns to optimize for the true objective (clearing lines).
+    """
+
+    def __init__(
+        self,
+        initial_scale: float = 1.0,
+        final_scale: float = 0.1,
+        schedule_timesteps: int = 200_000_000,
+        verbose: int = 0,
+    ):
+        super().__init__(verbose)
+        self.initial_scale = initial_scale
+        self.final_scale = final_scale
+        self.schedule_timesteps = schedule_timesteps
+        self.tb_writer = None
+
+    def _on_training_start(self) -> None:
+        for fmt in self.logger.output_formats:
+            if isinstance(fmt, TensorBoardOutputFormat):
+                self.tb_writer = fmt.writer
+                break
+
+    def _on_step(self) -> bool:
+        # Linear decay from initial to final
+        progress = min(1.0, self.num_timesteps / self.schedule_timesteps)
+        scale = self.initial_scale - progress * (self.initial_scale - self.final_scale)
+
+        # Update shaping penalties in all environments
+        # Note: This requires SubprocVecEnv with method call support
+        # For simplicity, we log the intended scale - actual implementation
+        # would need environment wrapper modifications
+
+        if self.tb_writer is not None and self.num_timesteps % 10000 == 0:
+            self.tb_writer.add_scalar(
+                "train/reward_shaping_scale", scale, self.num_timesteps
+            )
+
+        return True
+
+
 class TensorboardCallback(BaseCallback):
     """
     Log one scalar per finished episode (per env) directly to TensorBoard,

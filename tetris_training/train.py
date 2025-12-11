@@ -2,8 +2,12 @@ import multiprocessing as mp
 import os
 import traceback
 from pathlib import Path
+from typing import Dict
 
+import gymnasium as gym
 import structlog
+import torch as th
+import torch.nn as nn
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import (
     CallbackList,
@@ -11,11 +15,81 @@ from stable_baselines3.common.callbacks import (
     EvalCallback,
 )
 from stable_baselines3.common.monitor import Monitor
+from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 from stable_baselines3.common.utils import set_random_seed
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecNormalize
 
-from .callbacks import TensorboardCallback
+from .callbacks import EntropyScheduleCallback, TensorboardCallback
 from .environment import TetrisEnv
+
+
+class TetrisCNNExtractor(BaseFeaturesExtractor):
+    """
+    Custom feature extractor for Tetris that uses:
+    - CNN for the board state (spatial patterns)
+    - MLP for heights and scalar features
+
+    This architecture is specifically designed for Tetris where:
+    - The board has spatial structure that CNNs can exploit
+    - Heights and features are already meaningful representations
+    """
+
+    def __init__(
+        self,
+        observation_space: gym.spaces.Dict,
+        features_dim: int = 256,
+    ):
+        super().__init__(observation_space, features_dim)
+
+        # CNN for board processing (input: 1x18x10)
+        self.board_cnn = nn.Sequential(
+            nn.Conv2d(1, 32, kernel_size=3, stride=1, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(32, 64, kernel_size=3, stride=1, padding=1),
+            nn.ReLU(),
+            nn.MaxPool2d(kernel_size=2, stride=2),  # -> 64x9x5
+            nn.Conv2d(64, 64, kernel_size=3, stride=1, padding=1),
+            nn.ReLU(),
+            nn.Flatten(),
+        )
+
+        # Calculate CNN output size: 64 channels * 9 * 5 = 2880
+        with th.no_grad():
+            sample_board = th.zeros(1, 1, 18, 10)
+            cnn_out_dim = self.board_cnn(sample_board).shape[1]
+
+        # MLP for heights (10 values)
+        self.heights_mlp = nn.Sequential(
+            nn.Linear(10, 32),
+            nn.ReLU(),
+            nn.Linear(32, 32),
+            nn.ReLU(),
+        )
+
+        # MLP for scalar features (6 values)
+        self.features_mlp = nn.Sequential(
+            nn.Linear(6, 32),
+            nn.ReLU(),
+            nn.Linear(32, 32),
+            nn.ReLU(),
+        )
+
+        # Combined processing
+        combined_dim = cnn_out_dim + 32 + 32
+        self.combined_mlp = nn.Sequential(
+            nn.Linear(combined_dim, 256),
+            nn.ReLU(),
+            nn.Linear(256, features_dim),
+            nn.ReLU(),
+        )
+
+    def forward(self, observations: Dict[str, th.Tensor]) -> th.Tensor:
+        board_features = self.board_cnn(observations["board"])
+        heights_features = self.heights_mlp(observations["heights"])
+        scalar_features = self.features_mlp(observations["features"])
+
+        combined = th.cat([board_features, heights_features, scalar_features], dim=1)
+        return self.combined_mlp(combined)
 
 LOGGER = structlog.get_logger(__file__)
 
@@ -70,20 +144,22 @@ def main():
 
     train_env = build_vecenv(NUM_CPU, env_config, SEED)
 
-    # Reward/obs normalization greatly helps PPO on sparse/peaky rewards.
+    # Reward normalization helps PPO on sparse/peaky rewards.
+    # We disable observation normalization since our observations are already
+    # well-scaled (0-1 range) and the CNN expects consistent input ranges.
     # Important: we save & reload stats across runs.
+    GAMMA = 0.995  # Match the PPO gamma
     if VECSCALE_PATH.exists():
         train_env = VecNormalize.load(str(VECSCALE_PATH), train_env)
         train_env.training = True
-        # keep gamma consistent with PPO gamma
-        train_env.gamma = 0.997
+        train_env.gamma = GAMMA
     else:
         train_env = VecNormalize(
             train_env,
-            norm_obs=True,  # safe with "binary"/"float32" obs
-            norm_reward=True,
+            norm_obs=False,  # Obs already normalized in environment
+            norm_reward=True,  # Reward normalization still helpful
             clip_obs=10.0,
-            gamma=0.997,
+            gamma=GAMMA,
         )
 
     # Use DummyVecEnv with 1–4 envs; share VecNormalize stats.
@@ -97,10 +173,10 @@ def main():
         eval_env = VecNormalize(
             eval_env_raw,
             training=False,
-            norm_obs=True,
+            norm_obs=False,  # Match train_env settings
             norm_reward=True,
             clip_obs=10.0,
-            gamma=0.997,
+            gamma=GAMMA,
         )
     eval_env.training = False  # VERY important: do not update stats during eval
 
@@ -139,9 +215,40 @@ def main():
         n_eval_episodes=10,
     )
     tensorboard_callback = TensorboardCallback(train_env)
+    # Entropy schedule: start high for exploration, decay over time
+    entropy_callback = EntropyScheduleCallback(
+        initial_ent_coef=0.05,  # High exploration at start
+        final_ent_coef=0.005,  # More deterministic later
+        schedule_timesteps=100_000_000,  # Decay over 100M steps
+    )
 
     # ---- model (create or load) ----
-    policy_kwargs = dict(net_arch=[256, 256])
+    # Custom CNN feature extractor for the board + MLP for other features
+    policy_kwargs = dict(
+        features_extractor_class=TetrisCNNExtractor,
+        features_extractor_kwargs=dict(features_dim=256),
+        # Separate actor/critic networks after feature extraction
+        net_arch=dict(pi=[128, 64], vf=[128, 64]),
+        # Use orthogonal initialization for better training stability
+        ortho_init=True,
+    )
+
+    # Improved hyperparameters for Tetris learning
+    # Higher entropy for more exploration early on
+    ent_coef = 0.02
+    # Lower gamma since episodes can be long and immediate rewards matter
+    gamma = 0.995
+    # Learning rate with linear decay
+    learning_rate = 2.5e-4
+    # GAE lambda - slightly lower for faster credit assignment
+    gae_lambda = 0.95
+    # Clip range for PPO
+    clip_range = 0.2
+    # Value function coefficient
+    vf_coef = 0.5
+    # Max gradient norm
+    max_grad_norm = 0.5
+
     if MODEL_PATH.exists():
         LOGGER.info("Loading existing PPO", file=str(MODEL_PATH))
         model = PPO.load(
@@ -153,8 +260,9 @@ def main():
                 "n_steps": n_steps,
                 "batch_size": batch_size,
                 "n_epochs": n_epochs,
-                "gamma": 0.997,
-                "ent_coef": 0.01,
+                "gamma": gamma,
+                "ent_coef": ent_coef,
+                "gae_lambda": gae_lambda,
             },
         )
         # If the saved model had different policy arch, we keep it; change later if needed.
@@ -166,9 +274,13 @@ def main():
             n_steps=n_steps,
             batch_size=batch_size,
             n_epochs=n_epochs,
-            gamma=0.997,
-            ent_coef=0.01,
-            learning_rate=3e-4,
+            gamma=gamma,
+            ent_coef=ent_coef,
+            learning_rate=learning_rate,
+            gae_lambda=gae_lambda,
+            clip_range=clip_range,
+            vf_coef=vf_coef,
+            max_grad_norm=max_grad_norm,
             seed=SEED,
             tensorboard_log=str(RUN_DIRECTORY / "tboard"),
             policy_kwargs=policy_kwargs,
@@ -181,7 +293,7 @@ def main():
     model.learn(
         total_timesteps=total_timesteps,
         callback=CallbackList(
-            [checkpoint_callback, eval_callback, tensorboard_callback]
+            [checkpoint_callback, eval_callback, tensorboard_callback, entropy_callback]
         ),
         progress_bar=True,
     )

@@ -2,6 +2,7 @@ import sys
 import traceback
 import uuid
 from pathlib import Path
+from typing import Optional
 
 import gymnasium as gym
 import mediapy as media
@@ -11,6 +12,35 @@ from pyboy import PyBoy
 from pyboy.utils import WindowEvent
 
 logger = structlog.get_logger(__file__)
+
+
+def count_holes(board: np.ndarray) -> int:
+    """Count holes in the board. A hole is an empty cell with a filled cell above it."""
+    holes = 0
+    for col in range(board.shape[1]):
+        found_block = False
+        for row in range(board.shape[0]):
+            if board[row, col] != 0:
+                found_block = True
+            elif found_block:
+                holes += 1
+    return holes
+
+
+def get_column_heights(board: np.ndarray) -> np.ndarray:
+    """Get the height of each column (distance from top to first filled cell)."""
+    heights = np.zeros(board.shape[1], dtype=np.int32)
+    for col in range(board.shape[1]):
+        for row in range(board.shape[0]):
+            if board[row, col] != 0:
+                heights[col] = board.shape[0] - row
+                break
+    return heights
+
+
+def get_bumpiness(heights: np.ndarray) -> int:
+    """Calculate bumpiness (sum of absolute differences between adjacent columns)."""
+    return int(np.sum(np.abs(np.diff(heights))))
 
 
 class TetrisEnv(gym.Env):
@@ -23,6 +53,12 @@ class TetrisEnv(gym.Env):
         line_cleared_reward: float = 1.0,  # reward = (Number of lines cleared ** 2) * lines_cleared_reward
         score_increase_reward: float = 0.0,  # reward = amount of score increase * score_increase_reward
         level_increase_reward: float = 10.0,  # reward = levels gained * level_increase_reward
+        # New reward shaping parameters
+        hole_penalty: float = -0.5,  # penalty per new hole created
+        height_penalty: float = -0.01,  # penalty based on max column height
+        bumpiness_penalty: float = -0.01,  # penalty for uneven surface
+        survival_reward: float = 0.001,  # small reward for staying alive each step
+        piece_placed_reward: float = 0.1,  # reward for successfully placing a piece
         max_score: float = 1_000_000.0,
         max_lines: float = 500.0,
         max_level: float = 20.0,
@@ -69,6 +105,12 @@ class TetrisEnv(gym.Env):
         self.line_cleared_reward = line_cleared_reward
         self.score_increase_reward = score_increase_reward
         self.level_increase_reward = level_increase_reward
+        # New reward shaping parameters
+        self.hole_penalty = hole_penalty
+        self.height_penalty = height_penalty
+        self.bumpiness_penalty = bumpiness_penalty
+        self.survival_reward = survival_reward
+        self.piece_placed_reward = piece_placed_reward
         self.max_lines = max_lines
         self.max_score = max_score
         self.max_level = max_level
@@ -108,14 +150,22 @@ class TetrisEnv(gym.Env):
         # such as lines cleared, score, and level. We will also use this to get a 2D Array of
         # The game board.
         self._update_prev_values()
+
+        # Enhanced observation space with additional features for better learning
         self.observation_space = gym.spaces.Dict(
             {
+                # Board state - shape (1, 18, 10) for CNN compatibility
                 "board": gym.spaces.Box(
-                    low=0, high=255, shape=self.matrix_shape, dtype=np.uint8
+                    low=0, high=1, shape=(1, *self.matrix_shape), dtype=np.float32
                 ),
-                "score": gym.spaces.Box(low=0.0, high=1.0, dtype=np.float32),
-                "lines": gym.spaces.Box(low=0.0, high=1.0, dtype=np.float32),
-                "level": gym.spaces.Box(low=0.0, high=1.0, dtype=np.float32),
+                # Column heights - normalized, shape (10,)
+                "heights": gym.spaces.Box(
+                    low=0.0, high=1.0, shape=(10,), dtype=np.float32
+                ),
+                # Scalar features: score, lines, level, holes, bumpiness, max_height
+                "features": gym.spaces.Box(
+                    low=0.0, high=1.0, shape=(6,), dtype=np.float32
+                ),
             }
         )
 
@@ -217,13 +267,34 @@ class TetrisEnv(gym.Env):
     def _obs_dict(self) -> dict:
         """Return a normalized dictionary of observation values.
 
-        Score, Lines, and Level are all normalized to a value between 0-1, which is easier for training than arbitrary numbers.
+        Enhanced observations include:
+        - Board state (normalized, with channel dimension for CNN)
+        - Column heights (normalized)
+        - Features: score, lines, level, holes, bumpiness, max_height (all normalized)
         """
+        board = np.asarray(self.tetris.game_area(), dtype=np.float32)
+        heights = get_column_heights(board.astype(np.uint8))
+        holes = count_holes(board.astype(np.uint8))
+        bumpiness = get_bumpiness(heights)
+        max_height = heights.max() if len(heights) > 0 else 0
+
         return {
-            "board": np.asarray(self.tetris.game_area(), dtype=np.uint8),
-            "score": np.array([self.tetris.score / self.max_score], dtype=np.float32),
-            "lines": np.array([self.tetris.lines / self.max_lines], dtype=np.float32),
-            "level": np.array([self.tetris.level / self.max_level], dtype=np.float32),
+            # Board with channel dimension for CNN - shape (1, 18, 10)
+            "board": board.reshape(1, *self.matrix_shape),
+            # Normalized column heights
+            "heights": (heights / self.matrix_shape[0]).astype(np.float32),
+            # Combined features vector
+            "features": np.array(
+                [
+                    self.tetris.score / self.max_score,
+                    self.tetris.lines / self.max_lines,
+                    self.tetris.level / self.max_level,
+                    min(holes / 20.0, 1.0),  # normalize holes (cap at 20)
+                    min(bumpiness / 30.0, 1.0),  # normalize bumpiness (cap at 30)
+                    max_height / self.matrix_shape[0],  # normalize max height
+                ],
+                dtype=np.float32,
+            ),
         }
 
     def _update_prev_values(self) -> None:
@@ -231,8 +302,17 @@ class TetrisEnv(gym.Env):
         self._prev_lines = int(self.tetris.lines)
         self._prev_score = int(self.tetris.score)
         self._prev_level = int(self.tetris.level)
-        self._prev_board: np.ndarray = self.tetris.game_area()
+        self._prev_board: np.ndarray = np.asarray(self.tetris.game_area(), dtype=np.uint8)
+        self._prev_holes = count_holes(self._prev_board)
+        self._prev_heights = get_column_heights(self._prev_board)
+        self._prev_bumpiness = get_bumpiness(self._prev_heights)
+        self._prev_max_height = int(self._prev_heights.max()) if len(self._prev_heights) > 0 else 0
+        self._prev_piece_count = self._count_filled_cells(self._prev_board)
         self._game_over = bool(self.tetris.game_over())
+
+    def _count_filled_cells(self, board: np.ndarray) -> int:
+        """Count the number of filled cells on the board."""
+        return int(np.sum(board != 0))
 
     def _send_action(self, action: int) -> None:
         """Manage an action being executed."""
@@ -255,14 +335,32 @@ class TetrisEnv(gym.Env):
             self.add_video_frame()
 
     def _calculate_reward(self) -> float:
-        """Calculate a reward value based on the performed action."""
+        """Calculate a reward value based on the performed action.
+
+        Enhanced reward shaping includes:
+        - Quadratic reward for clearing lines (incentivizes Tetrises)
+        - Penalty for creating holes
+        - Penalty for increasing max height
+        - Penalty for increasing bumpiness
+        - Small survival reward
+        - Reward for successfully placing a piece
+        """
         current_lines = self.tetris.lines
         current_score = self.tetris.score
         current_level = self.tetris.level
+        current_board = np.asarray(self.tetris.game_area(), dtype=np.uint8)
+        current_holes = count_holes(current_board)
+        current_heights = get_column_heights(current_board)
+        current_bumpiness = get_bumpiness(current_heights)
+        current_max_height = int(current_heights.max()) if len(current_heights) > 0 else 0
+        current_piece_count = self._count_filled_cells(current_board)
 
-        lines_reward = (
-            max(current_lines - self._prev_lines, 0) ** 2
-        ) * self.line_cleared_reward
+        # === Primary rewards ===
+        lines_cleared = max(current_lines - self._prev_lines, 0)
+        # Quadratic scaling heavily rewards multi-line clears
+        # 1 line = 1, 2 lines = 4, 3 lines = 9, 4 lines (Tetris) = 16
+        lines_reward = (lines_cleared ** 2) * self.line_cleared_reward
+
         score_reward = (
             max(current_score - self._prev_score, 0) * self.score_increase_reward
         )
@@ -270,7 +368,50 @@ class TetrisEnv(gym.Env):
             max(current_level - self._prev_level, 0) * self.level_increase_reward
         )
 
-        return lines_reward + score_reward + level_reward
+        # === Auxiliary shaping rewards ===
+        # Penalize creating new holes
+        new_holes = current_holes - self._prev_holes
+        hole_reward = new_holes * self.hole_penalty if new_holes > 0 else 0
+
+        # Penalize increasing max height (scaled by how high it is)
+        height_increase = current_max_height - self._prev_max_height
+        # Exponential penalty as height increases - more dangerous near top
+        if current_max_height > 10:
+            height_reward = height_increase * self.height_penalty * (current_max_height / 10)
+        else:
+            height_reward = height_increase * self.height_penalty
+
+        # Penalize increased bumpiness
+        bumpiness_increase = current_bumpiness - self._prev_bumpiness
+        bumpiness_reward = bumpiness_increase * self.bumpiness_penalty if bumpiness_increase > 0 else 0
+
+        # Small survival reward - encourages staying alive
+        survival = self.survival_reward
+
+        # Reward for placing a piece (detected by decrease in cells after line clear
+        # or a piece has been locked in place)
+        piece_placed = 0.0
+        if lines_cleared > 0:
+            # If lines were cleared, the agent successfully placed a piece
+            piece_placed = self.piece_placed_reward
+        elif current_piece_count > self._prev_piece_count:
+            # More cells filled could indicate a piece was placed (without clearing)
+            # Only reward if we're not about to die
+            if current_max_height < 16:
+                piece_placed = self.piece_placed_reward * 0.5
+
+        total_reward = (
+            lines_reward
+            + score_reward
+            + level_reward
+            + hole_reward
+            + height_reward
+            + bumpiness_reward
+            + survival
+            + piece_placed
+        )
+
+        return total_reward
 
     ###################
     # VIDEO RECORDING #

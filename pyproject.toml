@@ -10,4 +10,5 @@ dependencies = [
     "pyboy[botsupport]>=2.6.0",
     "stable-baselines3[extra]>=2.7.0",
     "structlog>=25.4.0",
+    "tensorboard>=2.20.0",
 ]

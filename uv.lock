@@ -1,5 +1,5 @@
 version = 1
-revision = 2
+revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
     "sys_platform == 'darwin'",
@@ -1293,6 +1293,7 @@ dependencies = [
     { name = "pyboy" },
     { name = "stable-baselines3", extra = ["extra"] },
     { name = "structlog" },
+    { name = "tensorboard" },
 ]
 
 [package.metadata]
@@ -1302,6 +1303,7 @@ requires-dist = [
     { name = "pyboy", extras = ["botsupport"], specifier = ">=2.6.0" },
     { name = "stable-baselines3", extras = ["extra"], specifier = ">=2.7.0" },
     { name = "structlog", specifier = ">=25.4.0" },
+    { name = "tensorboard", specifier = ">=2.20.0" },
 ]
 
 [[package]]
