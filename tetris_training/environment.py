@@ -43,22 +43,40 @@ def get_bumpiness(heights: np.ndarray) -> int:
     return int(np.sum(np.abs(np.diff(heights))))
 
 
+# Mapping of piece IDs to one-hot indices (7 tetromino types)
+# Based on PyBoy's tetris wrapper next_tetromino() return values
+PIECE_ID_TO_INDEX = {
+    0: 0,   # I piece
+    1: 1,   # O piece
+    2: 2,   # T piece
+    3: 3,   # S piece
+    4: 4,   # Z piece
+    5: 5,   # J piece
+    6: 6,   # L piece
+}
+NUM_PIECE_TYPES = 7
+
+
 class TetrisEnv(gym.Env):
     def __init__(
         self,
         game_path: str,
-        action_frames: int = 24,
+        action_frames: int = 16,  # Reduced from 24 for faster piece placement
         max_episode_steps: int = 5_000,
-        death_penalty: float = -5.0,
-        line_cleared_reward: float = 1.0,  # reward = (Number of lines cleared ** 2) * lines_cleared_reward
+        death_penalty: float = -10.0,  # Stronger death penalty
+        line_cleared_reward: float = 10.0,  # Increased: (lines^2) * 10 = 10/40/90/160
         score_increase_reward: float = 0.0,  # reward = amount of score increase * score_increase_reward
-        level_increase_reward: float = 10.0,  # reward = levels gained * level_increase_reward
-        # New reward shaping parameters
-        hole_penalty: float = -0.5,  # penalty per new hole created
-        height_penalty: float = -0.01,  # penalty based on max column height
-        bumpiness_penalty: float = -0.01,  # penalty for uneven surface
-        survival_reward: float = 0.001,  # small reward for staying alive each step
-        piece_placed_reward: float = 0.1,  # reward for successfully placing a piece
+        level_increase_reward: float = 5.0,  # Reduced - level is less important than lines
+        # Reward shaping parameters - rebalanced for better learning
+        hole_penalty: float = -2.0,  # Stronger penalty per new hole
+        height_penalty: float = -0.1,  # Stronger penalty for height increase
+        bumpiness_penalty: float = -0.05,  # Moderate penalty for uneven surface
+        survival_reward: float = 0.0,  # Removed - was dominating reward signal
+        piece_placed_reward: float = 0.0,  # Removed - was dominating reward signal
+        # New: reward for cleaning up the board
+        hole_cleared_reward: float = 1.0,  # Reward for clearing holes via line clears
+        height_decreased_reward: float = 0.05,  # Small reward for reducing height
+        well_placed_bonus: float = 0.5,  # Bonus for placing pieces that don't create holes
         max_score: float = 1_000_000.0,
         max_lines: float = 500.0,
         max_level: float = 20.0,
@@ -111,6 +129,9 @@ class TetrisEnv(gym.Env):
         self.bumpiness_penalty = bumpiness_penalty
         self.survival_reward = survival_reward
         self.piece_placed_reward = piece_placed_reward
+        self.hole_cleared_reward = hole_cleared_reward
+        self.height_decreased_reward = height_decreased_reward
+        self.well_placed_bonus = well_placed_bonus
         self.max_lines = max_lines
         self.max_score = max_score
         self.max_level = max_level
@@ -165,6 +186,10 @@ class TetrisEnv(gym.Env):
                 # Scalar features: score, lines, level, holes, bumpiness, max_height
                 "features": gym.spaces.Box(
                     low=0.0, high=1.0, shape=(6,), dtype=np.float32
+                ),
+                # Next piece - one-hot encoded (7 piece types)
+                "next_piece": gym.spaces.Box(
+                    low=0.0, high=1.0, shape=(NUM_PIECE_TYPES,), dtype=np.float32
                 ),
             }
         )
@@ -271,12 +296,23 @@ class TetrisEnv(gym.Env):
         - Board state (normalized, with channel dimension for CNN)
         - Column heights (normalized)
         - Features: score, lines, level, holes, bumpiness, max_height (all normalized)
+        - Next piece (one-hot encoded)
         """
         board = np.asarray(self.tetris.game_area(), dtype=np.float32)
         heights = get_column_heights(board.astype(np.uint8))
         holes = count_holes(board.astype(np.uint8))
         bumpiness = get_bumpiness(heights)
         max_height = heights.max() if len(heights) > 0 else 0
+
+        # Get next piece as one-hot encoding
+        next_piece_one_hot = np.zeros(NUM_PIECE_TYPES, dtype=np.float32)
+        try:
+            next_piece_id = self.tetris.next_tetromino()
+            if next_piece_id in PIECE_ID_TO_INDEX:
+                next_piece_one_hot[PIECE_ID_TO_INDEX[next_piece_id]] = 1.0
+        except Exception:
+            # If we can't get next piece, leave as zeros
+            pass
 
         return {
             # Board with channel dimension for CNN - shape (1, 18, 10)
@@ -295,6 +331,8 @@ class TetrisEnv(gym.Env):
                 ],
                 dtype=np.float32,
             ),
+            # Next piece one-hot encoded
+            "next_piece": next_piece_one_hot,
         }
 
     def _update_prev_values(self) -> None:
@@ -337,13 +375,11 @@ class TetrisEnv(gym.Env):
     def _calculate_reward(self) -> float:
         """Calculate a reward value based on the performed action.
 
-        Enhanced reward shaping includes:
-        - Quadratic reward for clearing lines (incentivizes Tetrises)
-        - Penalty for creating holes
-        - Penalty for increasing max height
-        - Penalty for increasing bumpiness
-        - Small survival reward
-        - Reward for successfully placing a piece
+        Rebalanced reward shaping focused on:
+        - Strong quadratic reward for clearing lines (the primary objective)
+        - Significant penalties for creating holes and increasing height
+        - Rewards for cleaning up the board (clearing holes, reducing height)
+        - Bonus for well-placed pieces that don't create holes
         """
         current_lines = self.tetris.lines
         current_score = self.tetris.score
@@ -355,10 +391,9 @@ class TetrisEnv(gym.Env):
         current_max_height = int(current_heights.max()) if len(current_heights) > 0 else 0
         current_piece_count = self._count_filled_cells(current_board)
 
-        # === Primary rewards ===
+        # === Primary rewards (dominant signal) ===
         lines_cleared = max(current_lines - self._prev_lines, 0)
-        # Quadratic scaling heavily rewards multi-line clears
-        # 1 line = 1, 2 lines = 4, 3 lines = 9, 4 lines (Tetris) = 16
+        # Quadratic scaling: 1=10, 2=40, 3=90, 4(Tetris)=160
         lines_reward = (lines_cleared ** 2) * self.line_cleared_reward
 
         score_reward = (
@@ -368,37 +403,53 @@ class TetrisEnv(gym.Env):
             max(current_level - self._prev_level, 0) * self.level_increase_reward
         )
 
-        # === Auxiliary shaping rewards ===
-        # Penalize creating new holes
-        new_holes = current_holes - self._prev_holes
-        hole_reward = new_holes * self.hole_penalty if new_holes > 0 else 0
-
-        # Penalize increasing max height (scaled by how high it is)
-        height_increase = current_max_height - self._prev_max_height
-        # Exponential penalty as height increases - more dangerous near top
-        if current_max_height > 10:
-            height_reward = height_increase * self.height_penalty * (current_max_height / 10)
+        # === Hole management (critical for good Tetris play) ===
+        hole_delta = current_holes - self._prev_holes
+        if hole_delta > 0:
+            # Penalize creating new holes - scaled by current hole count
+            # More holes = bigger penalty for adding more
+            hole_reward = hole_delta * self.hole_penalty * (1 + current_holes / 10)
+        elif hole_delta < 0:
+            # Reward clearing holes (via line clears)
+            hole_reward = abs(hole_delta) * self.hole_cleared_reward
         else:
-            height_reward = height_increase * self.height_penalty
+            hole_reward = 0.0
 
-        # Penalize increased bumpiness
-        bumpiness_increase = current_bumpiness - self._prev_bumpiness
-        bumpiness_reward = bumpiness_increase * self.bumpiness_penalty if bumpiness_increase > 0 else 0
+        # === Height management ===
+        height_delta = current_max_height - self._prev_max_height
+        if height_delta > 0:
+            # Penalize increasing height - exponential scaling as board fills
+            # Low board (height < 8): minor penalty
+            # Mid board (8-12): moderate penalty
+            # High board (12+): severe penalty
+            height_scale = 1.0 + max(0, (current_max_height - 8)) * 0.5
+            height_reward = height_delta * self.height_penalty * height_scale
+        elif height_delta < 0:
+            # Reward reducing height (via line clears)
+            height_reward = abs(height_delta) * self.height_decreased_reward
+        else:
+            height_reward = 0.0
 
-        # Small survival reward - encourages staying alive
+        # === Bumpiness penalty (encourage flat surfaces) ===
+        bumpiness_delta = current_bumpiness - self._prev_bumpiness
+        if bumpiness_delta > 0:
+            bumpiness_reward = bumpiness_delta * self.bumpiness_penalty
+        else:
+            # Small reward for reducing bumpiness
+            bumpiness_reward = abs(bumpiness_delta) * 0.01
+
+        # === Well-placed piece bonus ===
+        # Reward pieces that don't create holes and keep the board tidy
+        well_placed_bonus = 0.0
+        piece_was_placed = current_piece_count != self._prev_piece_count or lines_cleared > 0
+        if piece_was_placed and hole_delta <= 0 and current_max_height < 14:
+            well_placed_bonus = self.well_placed_bonus
+            # Extra bonus if bumpiness also didn't increase
+            if bumpiness_delta <= 0:
+                well_placed_bonus += 0.25
+
+        # Small survival reward (minimal to not dominate)
         survival = self.survival_reward
-
-        # Reward for placing a piece (detected by decrease in cells after line clear
-        # or a piece has been locked in place)
-        piece_placed = 0.0
-        if lines_cleared > 0:
-            # If lines were cleared, the agent successfully placed a piece
-            piece_placed = self.piece_placed_reward
-        elif current_piece_count > self._prev_piece_count:
-            # More cells filled could indicate a piece was placed (without clearing)
-            # Only reward if we're not about to die
-            if current_max_height < 16:
-                piece_placed = self.piece_placed_reward * 0.5
 
         total_reward = (
             lines_reward
@@ -407,8 +458,8 @@ class TetrisEnv(gym.Env):
             + hole_reward
             + height_reward
             + bumpiness_reward
+            + well_placed_bonus
             + survival
-            + piece_placed
         )
 
         return total_reward

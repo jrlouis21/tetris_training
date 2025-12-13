@@ -27,11 +27,12 @@ class TetrisCNNExtractor(BaseFeaturesExtractor):
     """
     Custom feature extractor for Tetris that uses:
     - CNN for the board state (spatial patterns)
-    - MLP for heights and scalar features
+    - MLP for heights, scalar features, and next piece
 
     This architecture is specifically designed for Tetris where:
     - The board has spatial structure that CNNs can exploit
     - Heights and features are already meaningful representations
+    - Next piece is critical for planning
     """
 
     def __init__(
@@ -42,42 +43,56 @@ class TetrisCNNExtractor(BaseFeaturesExtractor):
         super().__init__(observation_space, features_dim)
 
         # CNN for board processing (input: 1x18x10)
+        # Deeper network with more filters for better pattern recognition
         self.board_cnn = nn.Sequential(
             nn.Conv2d(1, 32, kernel_size=3, stride=1, padding=1),
             nn.ReLU(),
             nn.Conv2d(32, 64, kernel_size=3, stride=1, padding=1),
             nn.ReLU(),
             nn.MaxPool2d(kernel_size=2, stride=2),  # -> 64x9x5
-            nn.Conv2d(64, 64, kernel_size=3, stride=1, padding=1),
+            nn.Conv2d(64, 128, kernel_size=3, stride=1, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(128, 128, kernel_size=3, stride=1, padding=1),
             nn.ReLU(),
             nn.Flatten(),
         )
 
-        # Calculate CNN output size: 64 channels * 9 * 5 = 2880
+        # Calculate CNN output size: 128 channels * 9 * 5 = 5760
         with th.no_grad():
             sample_board = th.zeros(1, 1, 18, 10)
             cnn_out_dim = self.board_cnn(sample_board).shape[1]
 
         # MLP for heights (10 values)
         self.heights_mlp = nn.Sequential(
-            nn.Linear(10, 32),
+            nn.Linear(10, 64),
             nn.ReLU(),
-            nn.Linear(32, 32),
+            nn.Linear(64, 64),
             nn.ReLU(),
         )
 
         # MLP for scalar features (6 values)
         self.features_mlp = nn.Sequential(
-            nn.Linear(6, 32),
+            nn.Linear(6, 64),
+            nn.ReLU(),
+            nn.Linear(64, 64),
+            nn.ReLU(),
+        )
+
+        # MLP for next piece (7 values - one-hot encoded)
+        self.next_piece_mlp = nn.Sequential(
+            nn.Linear(7, 32),
             nn.ReLU(),
             nn.Linear(32, 32),
             nn.ReLU(),
         )
 
-        # Combined processing
-        combined_dim = cnn_out_dim + 32 + 32
+        # Combined processing - larger capacity for complex decision making
+        combined_dim = cnn_out_dim + 64 + 64 + 32  # board + heights + features + next_piece
         self.combined_mlp = nn.Sequential(
-            nn.Linear(combined_dim, 256),
+            nn.Linear(combined_dim, 512),
+            nn.ReLU(),
+            nn.Dropout(0.1),  # Light dropout for regularization
+            nn.Linear(512, 256),
             nn.ReLU(),
             nn.Linear(256, features_dim),
             nn.ReLU(),
@@ -87,8 +102,9 @@ class TetrisCNNExtractor(BaseFeaturesExtractor):
         board_features = self.board_cnn(observations["board"])
         heights_features = self.heights_mlp(observations["heights"])
         scalar_features = self.features_mlp(observations["features"])
+        next_piece_features = self.next_piece_mlp(observations["next_piece"])
 
-        combined = th.cat([board_features, heights_features, scalar_features], dim=1)
+        combined = th.cat([board_features, heights_features, scalar_features, next_piece_features], dim=1)
         return self.combined_mlp(combined)
 
 LOGGER = structlog.get_logger(__file__)
@@ -215,11 +231,11 @@ def main():
         n_eval_episodes=10,
     )
     tensorboard_callback = TensorboardCallback(train_env)
-    # Entropy schedule: start high for exploration, decay over time
+    # Entropy schedule: start high for exploration, decay more gradually
     entropy_callback = EntropyScheduleCallback(
-        initial_ent_coef=0.05,  # High exploration at start
-        final_ent_coef=0.005,  # More deterministic later
-        schedule_timesteps=100_000_000,  # Decay over 100M steps
+        initial_ent_coef=0.1,  # Higher exploration at start
+        final_ent_coef=0.01,  # Keep some exploration even late in training
+        schedule_timesteps=300_000_000,  # Slower decay over 300M steps
     )
 
     # ---- model (create or load) ----
@@ -233,19 +249,27 @@ def main():
         ortho_init=True,
     )
 
-    # Improved hyperparameters for Tetris learning
-    # Higher entropy for more exploration early on
-    ent_coef = 0.02
-    # Lower gamma since episodes can be long and immediate rewards matter
-    gamma = 0.995
-    # Learning rate with linear decay
-    learning_rate = 2.5e-4
+    # Improved hyperparameters for Tetris learning - tuned for new reward structure
+    # Starting entropy (will be scheduled by callback)
+    ent_coef = 0.1
+    # Gamma - slightly higher for longer-term planning
+    gamma = 0.99
+    # Learning rate with linear decay - slightly lower for stability
+    learning_rate = 1e-4
+
+    def lr_schedule(progress_remaining: float) -> float:
+        """Linear learning rate schedule with warmup."""
+        # Warmup for first 5% of training
+        if progress_remaining > 0.95:
+            return 0.1 + 0.9 * (1.0 - progress_remaining) / 0.05
+        return progress_remaining
+
     # GAE lambda - slightly lower for faster credit assignment
     gae_lambda = 0.95
-    # Clip range for PPO
-    clip_range = 0.2
-    # Value function coefficient
-    vf_coef = 0.5
+    # Clip range for PPO - slightly tighter for more conservative updates
+    clip_range = 0.15
+    # Value function coefficient - higher to improve value estimation
+    vf_coef = 0.75
     # Max gradient norm
     max_grad_norm = 0.5
 
@@ -263,6 +287,8 @@ def main():
                 "gamma": gamma,
                 "ent_coef": ent_coef,
                 "gae_lambda": gae_lambda,
+                "clip_range": clip_range,
+                "vf_coef": vf_coef,
             },
         )
         # If the saved model had different policy arch, we keep it; change later if needed.
@@ -276,7 +302,7 @@ def main():
             n_epochs=n_epochs,
             gamma=gamma,
             ent_coef=ent_coef,
-            learning_rate=learning_rate,
+            learning_rate=lambda progress: learning_rate * lr_schedule(progress),
             gae_lambda=gae_lambda,
             clip_range=clip_range,
             vf_coef=vf_coef,
